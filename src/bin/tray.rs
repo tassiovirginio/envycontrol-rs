@@ -41,6 +41,38 @@ fn notify(summary: &str, body: &str) {
         .show();
 }
 
+/// Draws a GPU-card-like glyph: colored rounded square with a white chip outline.
+fn draw_icon(size: i32, (r, g, b): (u8, u8, u8)) -> ksni::Icon {
+    let n = size as f32;
+    let mut data = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            // rounded square mask
+            let (m, rad) = (n * 0.06, n * 0.2);
+            let cx = fx.clamp(m + rad, n - m - rad);
+            let cy = fy.clamp(m + rad, n - m - rad);
+            let inside = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() <= rad;
+            if !inside {
+                data.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            // chip: ring between 0.28n and 0.72n, with a solid core
+            let d = (fx - n / 2.0).abs().max((fy - n / 2.0).abs());
+            let ring = d <= n * 0.24 && d >= n * 0.17;
+            let core = d <= n * 0.09;
+            let pin = d <= n * 0.33 && d > n * 0.24 && ((fx as i32 / 5) + (fy as i32 / 5)) % 2 == 0
+                && (fx - n / 2.0).abs().min((fy - n / 2.0).abs()) < n * 0.17;
+            if ring || core || pin {
+                data.extend_from_slice(&[255, 255, 255, 255]);
+            } else {
+                data.extend_from_slice(&[255, r, g, b]); // ARGB32, network order
+            }
+        }
+    }
+    ksni::Icon { width: size, height: size, data }
+}
+
 struct EnvyTray {
     /// Current mode as reported by `envycontrol -q`.
     mode: Option<String>,
@@ -84,8 +116,15 @@ impl Tray for EnvyTray {
         "envycontrol".into()
     }
 
-    fn icon_name(&self) -> String {
-        "video-display".into()
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        // embedded icon: hosts that cannot resolve theme icons still show it
+        let color = match self.mode.as_deref() {
+            Some("integrated") => (0x3d, 0x8b, 0xfd), // blue
+            Some("nvidia") => (0x76, 0xb9, 0x00),     // nvidia green
+            Some("hybrid") => (0xf5, 0xa6, 0x23),     // orange
+            _ => (0x88, 0x88, 0x88),
+        };
+        vec![draw_icon(64, color)]
     }
 
     fn title(&self) -> String {
