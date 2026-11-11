@@ -318,7 +318,20 @@ fn apply_files(desired: &[(&str, String)], managed: &[String]) -> io::Result<()>
     Ok(())
 }
 
-/// Replace the managed file set with `desired` and rebuild the initramfs.
+/// Only the modprobe.d files end up in the initramfs (hook `modconf`); udev rules in
+/// /etc/udev/rules.d do not (hook `udev` ships a fixed list). So the render-node rule
+/// can change without a rebuild, and a rebuild is needed exactly when one of these differs.
+const INITRAMFS_INPUTS: [&str; 2] = [BLACKLIST_PATH, MODESET_PATH];
+
+fn initramfs_changed(old: &[(String, Option<Vec<u8>>)], desired: &[(&str, String)]) -> bool {
+    INITRAMFS_INPUTS.iter().any(|path| {
+        let before = old.iter().find(|(p, _)| p == path).and_then(|(_, c)| c.as_deref());
+        let after = desired.iter().find(|(p, _)| p == path).map(|(_, c)| c.as_bytes());
+        before != after
+    })
+}
+
+/// Replace the managed file set with `desired` and rebuild the initramfs when needed.
 /// On any failure the previous files are restored and the initramfs rebuilt again.
 fn commit_config(desired: &[(&str, String)]) {
     let managed = managed_paths();
@@ -328,7 +341,9 @@ fn commit_config(desired: &[(&str, String)]) {
         snapshot.restore();
         die("Configuration rolled back; nothing was changed");
     }
-    if !rebuild_initramfs() {
+    if !initramfs_changed(&snapshot.0, desired) {
+        println!("The initramfs does not depend on this change, skipping the rebuild");
+    } else if !rebuild_initramfs() {
         error!("An error ocurred while rebuilding the initramfs");
         snapshot.restore();
         warn!("Configuration rolled back, rebuilding the initramfs with the previous files");
@@ -551,5 +566,78 @@ fn main() {
         acquire_lock();
         commit_config(&[]);
         println!("Operation completed successfully");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn content<'a>(files: &'a [(&str, String)], path: &str) -> Option<&'a str> {
+        files.iter().find(|(p, _)| *p == path).map(|(_, c)| c.as_str())
+    }
+
+    fn snapshot_of(files: &[(&str, String)]) -> Vec<(String, Option<Vec<u8>>)> {
+        INITRAMFS_INPUTS
+            .iter()
+            .map(|p| (p.to_string(), content(files, p).map(|c| c.as_bytes().to_vec())))
+            .collect()
+    }
+
+    #[test]
+    fn integrated_files() {
+        let f = desired_files(Mode::Integrated, 2);
+        assert!(content(&f, BLACKLIST_PATH).is_some());
+        assert!(content(&f, UDEV_INTEGRATED_PATH).is_some());
+        assert!(content(&f, MODESET_PATH).is_none());
+        let rule = content(&f, RENDER_RULE_PATH).unwrap();
+        assert!(rule.contains(VENDOR_INTEL) && rule.contains("envy-ignore"));
+    }
+
+    #[test]
+    fn hybrid_files_follow_rtd3() {
+        let f = desired_files(Mode::Hybrid, 2);
+        assert!(content(&f, MODESET_PATH).unwrap().contains("NVreg_DynamicPowerManagement=0x02"));
+        assert!(content(&f, UDEV_PM_PATH).is_some());
+        let f = desired_files(Mode::Hybrid, 0);
+        assert!(content(&f, MODESET_PATH).unwrap().contains("NVreg_DynamicPowerManagement=0x00"));
+        assert!(content(&f, UDEV_PM_PATH).is_none());
+    }
+
+    #[test]
+    fn only_nvidia_mode_renders_on_nvidia() {
+        // get_current_mode() relies on this line existing in nvidia mode only
+        for (mode, expect) in [(Mode::Integrated, false), (Mode::Hybrid, false), (Mode::Nvidia, true)] {
+            let f = desired_files(mode, 2);
+            let rule = content(&f, RENDER_RULE_PATH).unwrap();
+            assert_eq!(rule.contains(NVIDIA_RENDER_MARK), expect, "{}", mode.as_str());
+            assert_eq!(rule.contains("envy-ignore"), !expect, "{}", mode.as_str());
+        }
+    }
+
+    #[test]
+    fn rebuild_only_when_modprobe_files_change() {
+        let hybrid = desired_files(Mode::Hybrid, 2);
+        let nvidia = desired_files(Mode::Nvidia, 2);
+        let integrated = desired_files(Mode::Integrated, 2);
+        // same modprobe.d content: only the udev render rule differs
+        assert!(!initramfs_changed(&snapshot_of(&hybrid), &nvidia));
+        assert!(!initramfs_changed(&snapshot_of(&nvidia), &hybrid));
+        assert!(!initramfs_changed(&snapshot_of(&hybrid), &hybrid));
+        // blacklist appears/disappears
+        assert!(initramfs_changed(&snapshot_of(&hybrid), &integrated));
+        assert!(initramfs_changed(&snapshot_of(&integrated), &hybrid));
+        // other RTD3 level rewrites nvidia.conf
+        assert!(initramfs_changed(&snapshot_of(&hybrid), &desired_files(Mode::Hybrid, 3)));
+        // reset removes everything
+        assert!(initramfs_changed(&snapshot_of(&hybrid), &[]));
+        assert!(!initramfs_changed(&snapshot_of(&[]), &[]));
+    }
+
+    #[test]
+    fn modes_have_names() {
+        assert_eq!(Mode::Integrated.as_str(), "integrated");
+        assert_eq!(Mode::Hybrid.as_str(), "hybrid");
+        assert_eq!(Mode::Nvidia.as_str(), "nvidia");
     }
 }

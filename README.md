@@ -31,7 +31,7 @@ cargo build --release
 sudo install -Dm755 target/release/envycontrol target/release/envycontrol-tray /usr/local/bin/
 ```
 
-`--status` prints both the configured mode (files, next boot) and the active one (what is running); the tray shows both. A switch is transactional: if writing files or `mkinitcpio` fails, the previous files are restored. A lock (`/run/envycontrol.lock`) prevents concurrent switches.
+`--status` prints both the configured mode (files, next boot) and the active one (what is running); the tray shows both. A switch is transactional: if writing files or `mkinitcpio` fails, the previous files are restored. The initramfs is rebuilt only when `/etc/modprobe.d/{blacklist-nvidia,nvidia}.conf` change (udev rules do not go into it), so hybrid <-> nvidia with the same `--rtd3` skips it. A lock (`/run/envycontrol.lock`) prevents concurrent switches.
 
 ### Arch package
 

@@ -1,11 +1,11 @@
 //! System tray icon (StatusNotifierItem) to switch GPU modes via `envycontrol`.
 //! Switching needs root, so it goes through `pkexec`.
 
-use ksni::blocking::TrayMethods;
+use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{RadioGroup, RadioItem, StandardItem};
 use ksni::{MenuItem, Tray};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -32,7 +32,10 @@ fn query_status() -> (Option<String>, Option<String>) {
     else {
         return (None, None);
     };
-    let text = String::from_utf8_lossy(&out.stdout);
+    parse_status(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_status(text: &str) -> (Option<String>, Option<String>) {
     let field = |key: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(key))
@@ -89,8 +92,10 @@ struct EnvyTray {
     active: Option<String>,
     /// Mode being applied right now, if any.
     switching: Option<String>,
-    refresh: Arc<Mutex<bool>>,
 }
+
+/// Lets the switching thread push the new state to the tray; set once in `main`.
+static HANDLE: OnceLock<Handle<EnvyTray>> = OnceLock::new();
 
 impl EnvyTray {
     fn switch(&mut self, target: &'static str) {
@@ -98,8 +103,10 @@ impl EnvyTray {
             return;
         }
         self.switching = Some(target.to_string());
-        *self.refresh.lock().unwrap() = true;
         thread::spawn(move || {
+            if let Some(h) = HANDLE.get() {
+                h.update(|_| ()); // redraw now: "Switching to ..."
+            }
             let ok = Command::new("pkexec")
                 .args([&envycontrol_bin(), "-s", target, "--live"])
                 .status()
@@ -118,12 +125,17 @@ impl EnvyTray {
             } else {
                 notify("EnvyControl", &format!("Failed to switch to {target} mode."));
             }
-            SWITCH_RESULT.lock().unwrap().replace((target, ok));
+            let (mode, active) = query_status();
+            if let Some(h) = HANDLE.get() {
+                h.update(|t| {
+                    t.mode = mode;
+                    t.active = active;
+                    t.switching = None;
+                });
+            }
         });
     }
 }
-
-static SWITCH_RESULT: Mutex<Option<(&'static str, bool)>> = Mutex::new(None);
 
 impl Tray for EnvyTray {
     fn id(&self) -> String {
@@ -199,13 +211,7 @@ impl Tray for EnvyTray {
 
 fn main() {
     let (mode, active) = query_status();
-    let tray = EnvyTray {
-        mode,
-        active,
-        switching: None,
-        refresh: Arc::new(Mutex::new(false)),
-    };
-    let refresh = tray.refresh.clone();
+    let tray = EnvyTray { mode, active, switching: None };
     let handle = match tray.spawn() {
         Ok(h) => h,
         Err(e) => {
@@ -213,26 +219,27 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let _ = HANDLE.set(handle.clone());
+    // all state changes are pushed by the switching thread; this only notices a dead service
+    while !handle.is_closed() {
+        thread::park_timeout(Duration::from_secs(30));
+    }
+}
 
-    loop {
-        thread::sleep(Duration::from_millis(500));
-        let result = SWITCH_RESULT.lock().unwrap().take();
-        let force = std::mem::take(&mut *refresh.lock().unwrap());
-        if result.is_none() && !force {
-            continue;
-        }
-        let (mode, active) = query_status();
-        if handle
-            .update(|t| {
-                t.mode = mode;
-                t.active = active;
-                if result.is_some() {
-                    t.switching = None;
-                }
-            })
-            .is_none()
-        {
-            break; // tray service stopped
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_status_lines() {
+        let (c, a) = parse_status("configured: hybrid\nactive: integrated\n");
+        assert_eq!((c.as_deref(), a.as_deref()), (Some("hybrid"), Some("integrated")));
+    }
+
+    #[test]
+    fn missing_fields_are_none() {
+        assert_eq!(parse_status(""), (None, None));
+        let (c, a) = parse_status("configured: nvidia\n");
+        assert_eq!((c.as_deref(), a), (Some("nvidia"), None));
     }
 }
