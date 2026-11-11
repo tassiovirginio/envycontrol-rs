@@ -375,7 +375,7 @@ fn desired_files(mode: Mode, rtd3: u8) -> Vec<(&'static str, String)> {
     // render node symlink for niri; unless Nvidia renders, also hide its card from niri
     let render = |vendor: &str| {
         let mut rule = RENDER_RULE.replacen("{}", vendor, 1);
-        if vendor != VENDOR_NVIDIA {
+        if vendor != PCI_NVIDIA {
             rule.push_str(IGNORE_RULE);
         }
         (RENDER_RULE_PATH, rule)
@@ -383,7 +383,7 @@ fn desired_files(mode: Mode, rtd3: u8) -> Vec<(&'static str, String)> {
     match mode {
         Mode::Integrated => vec![
             // the compositor must keep rendering on the Intel GPU
-            render(VENDOR_INTEL),
+            render(PCI_INTEL),
             // blacklist nouveau/nova/nvidia and power off the dGPU with udev
             (BLACKLIST_PATH, BLACKLIST_CONTENT.to_string()),
             (UDEV_INTEGRATED_PATH, UDEV_INTEGRATED.to_string()),
@@ -397,7 +397,7 @@ fn desired_files(mode: Mode, rtd3: u8) -> Vec<(&'static str, String)> {
             if rtd3 > 0 {
                 v.push((UDEV_PM_PATH, UDEV_PM_CONTENT.to_string()));
             }
-            v.push(render(if mode == Mode::Nvidia { VENDOR_NVIDIA } else { VENDOR_INTEL }));
+            v.push(render(if mode == Mode::Nvidia { PCI_NVIDIA } else { PCI_INTEL }));
             v
         }
     }
@@ -595,7 +595,7 @@ mod tests {
         assert!(content(&f, UDEV_INTEGRATED_PATH).is_some());
         assert!(content(&f, MODESET_PATH).is_none());
         let rule = content(&f, RENDER_RULE_PATH).unwrap();
-        assert!(rule.contains(VENDOR_INTEL) && rule.contains("envy-ignore"));
+        assert!(rule.contains(PCI_INTEL) && rule.contains("envy-ignore"));
     }
 
     #[test]
@@ -638,6 +638,22 @@ mod tests {
         // reset removes everything
         assert!(initramfs_changed(&snapshot_of(&hybrid), &[]));
         assert!(!initramfs_changed(&snapshot_of(&[]), &[]));
+    }
+
+    #[test]
+    fn render_rule_matches_the_device_not_its_ancestors() {
+        // ATTRS{vendor} walks up to the Intel root port in front of the Nvidia GPU, which made
+        // both render nodes claim /dev/dri/envy-render. The rule must key on ID_PATH only.
+        for mode in [Mode::Integrated, Mode::Hybrid, Mode::Nvidia] {
+            let f = desired_files(mode, 2);
+            let rule = content(&f, RENDER_RULE_PATH).unwrap();
+            assert!(!rule.contains("ATTRS") && !rule.contains("SUBSYSTEMS"), "{}", mode.as_str());
+            assert!(rule.contains("ENV{ID_PATH}"), "{}", mode.as_str());
+        }
+        // exactly one GPU claims envy-render in each mode
+        let hybrid = desired_files(Mode::Hybrid, 2);
+        let rule = content(&hybrid, RENDER_RULE_PATH).unwrap();
+        assert_eq!(rule.matches("dri/envy-render").count(), 1);
     }
 
     #[test]

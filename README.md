@@ -36,7 +36,7 @@ sudo install -Dm755 target/release/envycontrol target/release/envycontrol-tray /
 ### Arch package
 
 ```
-cd packaging/arch && makepkg -si
+cd packaging/arch && makepkg -fsi
 ```
 
 Installs both binaries, a polkit policy (`org.envycontrol.switch`, for a clear password prompt) and a `.desktop` for the tray. It conflicts with the Python `envycontrol` package. Requires `polkit` and `mkinitcpio`.
