@@ -389,7 +389,11 @@ fn desired_files(mode: Mode, rtd3: u8) -> Vec<(&'static str, String)> {
             (UDEV_INTEGRATED_PATH, UDEV_INTEGRATED.to_string()),
         ],
         Mode::Hybrid | Mode::Nvidia => {
-            let mut v = vec![(MODESET_PATH, MODESET_RTD3.replacen("{}", &rtd3.to_string(), 1))];
+            let mut modeset = MODESET_RTD3.replacen("{}", &rtd3.to_string(), 1);
+            if rtd3 > 0 {
+                modeset.push_str(GSP_OFF); // RTD3 needs the GSP firmware off on this GPU
+            }
+            let mut v = vec![(MODESET_PATH, modeset)];
             if rtd3 > 0 {
                 v.push((UDEV_PM_PATH, UDEV_PM_CONTENT.to_string()));
             }
@@ -598,9 +602,11 @@ mod tests {
     fn hybrid_files_follow_rtd3() {
         let f = desired_files(Mode::Hybrid, 2);
         assert!(content(&f, MODESET_PATH).unwrap().contains("NVreg_DynamicPowerManagement=0x02"));
+        assert!(content(&f, MODESET_PATH).unwrap().contains("NVreg_EnableGpuFirmware=0"));
         assert!(content(&f, UDEV_PM_PATH).is_some());
         let f = desired_files(Mode::Hybrid, 0);
         assert!(content(&f, MODESET_PATH).unwrap().contains("NVreg_DynamicPowerManagement=0x00"));
+        assert!(!content(&f, MODESET_PATH).unwrap().contains("EnableGpuFirmware"));
         assert!(content(&f, UDEV_PM_PATH).is_none());
     }
 

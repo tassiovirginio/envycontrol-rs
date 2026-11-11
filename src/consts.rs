@@ -112,3 +112,7 @@ SUBSYSTEM=="drm", KERNEL=="card[0-9]*", SUBSYSTEMS=="pci", ATTRS{vendor}=="0x10d
 "####;
 /// Line of the render rule that exists only in nvidia mode.
 pub const NVIDIA_RENDER_MARK: &str = r####"ATTRS{vendor}=="0x10de", SYMLINK+="dri/envy-render""####;
+
+/// Turing (TU117M) reports "Runtime D3 status: Not supported" with the GSP firmware on,
+/// and never suspends. Without it the GPU enters fine-grained RTD3 and D3cold.
+pub const GSP_OFF: &str = "options nvidia NVreg_EnableGpuFirmware=0\n";

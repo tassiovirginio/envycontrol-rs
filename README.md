@@ -12,7 +12,7 @@ Two binaries:
 Modes (config is written at once; with `--live` (the tray uses it) integrated <-> hybrid is applied without rebooting by removing the dGPU from the PCI bus or rescanning it. If the Nvidia modules are in use it falls back to "reboot needed"; `nvidia` needs a niri session restart):
 
 - `integrated`: nouveau/nvidia blacklisted, dGPU removed from the PCI bus by udev.
-- `hybrid`: nvidia loaded with `modeset=1` and fine-grained RTD3; Intel renders.
+- `hybrid`: nvidia loaded with `modeset=1`, fine-grained RTD3 and the GSP firmware off (`NVreg_EnableGpuFirmware=0`; with GSP on, this Turing GPU reports `Runtime D3: Not supported` and never suspends); Intel renders.
 - `nvidia`: same as hybrid, but the Nvidia GPU is the compositor render device.
 
 The compositor render device is a stable symlink, `/dev/dri/envy-render`, created by a udev rule that every mode rewrites. In integrated/hybrid the same rule also creates `/dev/dri/envy-ignore` (the Nvidia card) so niri never opens `/dev/nvidia*`, which keeps the GPU removable and lets it runtime-suspend; in nvidia mode that symlink does not exist. Add this once to `~/.config/niri/config.kdl`:
