@@ -24,6 +24,8 @@ pkgver() {
 
 build() {
   cd "$_root"
+  # makepkg has just rewritten pkgver= above, so the tree would look dirty: pin the revision
+  export ENVY_GIT="$(git describe --always --abbrev=7)"
   cargo build --release --locked --target-dir "$srcdir/target"
 }
 
