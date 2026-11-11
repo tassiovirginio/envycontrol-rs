@@ -9,10 +9,12 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
-const MODES: [(&str, &str); 3] = [
-    ("integrated", "Integrated (iGPU only)"),
-    ("hybrid", "Hybrid (on demand)"),
-    ("nvidia", "Nvidia (dGPU only)"),
+/// (mode, label, PNG icon for the menu). The icons are embedded: theme icon names
+/// (view-refresh, ...) are not resolved by every host and show as a magenta placeholder.
+const MODES: [(&str, &str, &[u8]); 3] = [
+    ("integrated", "Integrated (iGPU only)", include_bytes!("../../assets/menu-intel.png").as_slice()),
+    ("hybrid", "Hybrid (on demand)", include_bytes!("../../assets/menu-hybrid.png").as_slice()),
+    ("nvidia", "Nvidia (dGPU only)", include_bytes!("../../assets/menu-nvidia.png").as_slice()),
 ];
 
 /// Prefer the `envycontrol` sitting next to this binary, otherwise rely on PATH.
@@ -190,7 +192,7 @@ impl Tray for EnvyTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let selected = MODES
             .iter()
-            .position(|(m, _)| Some(*m) == self.mode.as_deref())
+            .position(|(m, _, _)| Some(*m) == self.mode.as_deref())
             .unwrap_or(0);
         let busy = self.switching.is_some();
 
@@ -213,8 +215,9 @@ impl Tray for EnvyTray {
                 select: Box::new(|this: &mut Self, idx| this.switch(MODES[idx].0)),
                 options: MODES
                     .iter()
-                    .map(|(_, label)| RadioItem {
+                    .map(|(_, label, icon)| RadioItem {
                         label: (*label).into(),
+                        icon_data: icon.to_vec(),
                         enabled: !busy,
                         ..Default::default()
                     })
@@ -226,7 +229,6 @@ impl Tray for EnvyTray {
         items.push(
             StandardItem {
                 label: "Refresh status".into(),
-                icon_name: "view-refresh".into(),
                 // the tray does not poll: re-read the state on demand
                 activate: Box::new(|this: &mut Self| this.apply(query_status())),
                 ..Default::default()
@@ -236,7 +238,6 @@ impl Tray for EnvyTray {
         items.push(
             StandardItem {
                 label: "Quit".into(),
-                icon_name: "application-exit".into(),
                 activate: Box::new(|_| std::process::exit(0)),
                 ..Default::default()
             }
@@ -311,6 +312,23 @@ mod tests {
             }
         }
         (sum[0] / n, sum[1] / n, sum[2] / n)
+    }
+
+    #[test]
+    fn menu_icons_are_valid_pngs() {
+        for (mode, _, png) in MODES {
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{mode}");
+            // IHDR: width and height are 24 px
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 24, "{mode}");
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 24, "{mode}");
+        }
+    }
+
+    #[test]
+    fn no_theme_icon_names_in_the_menu() {
+        // theme names render as a magenta placeholder on hosts that cannot resolve them
+        let src = include_str!("tray.rs");
+        assert!(!src.contains(concat!("icon_name", ": \"")), "use embedded icon_data instead");
     }
 
     #[test]

@@ -46,4 +46,10 @@ for name, img in (("intel", intel), ("nvidia", nvidia), ("hybrid", hybrid), ("un
         r, g, b, a = img.resize((n, n), Image.LANCZOS).convert("RGBA").split()
         with open(os.path.join(ROOT, "assets", f"{name}-{n}.argb"), "wb") as f:
             f.write(Image.merge("RGBA", (a, r, g, b)).tobytes())
-print("wrote", len(SIZES) * 4, "files to assets/")
+
+# menu icons: PNG (the DBusMenu icon-data format), one per mode, a bit larger than the
+# 22 px tray size so they stay sharp on HiDPI
+MENU = 24
+for name, img in (("intel", intel), ("hybrid", hybrid), ("nvidia", nvidia)):
+    img.resize((MENU, MENU), Image.LANCZOS).save(os.path.join(ROOT, "assets", f"menu-{name}.png"))
+print("wrote", len(SIZES) * 4, "tray icons and 3 menu icons to assets/")
