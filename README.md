@@ -1,6 +1,6 @@
-# EnvyControl (Rust)
+# envycontrol-rs
 
-Rust rewrite of [EnvyControl](http://github.com/bayasdev/envycontrol): easy GPU switching for Nvidia Optimus laptops under Linux.
+GPU mode switching (integrated / hybrid / nvidia) for an Nvidia Optimus laptop, with a system tray. A Rust rewrite and heavy specialization of [EnvyControl](http://github.com/bayasdev/envycontrol) by Victor Bayas (MIT). Version 1.0.0 is the first release under this name; the installed commands are still `envycontrol` and `envycontrol-tray`.
 
 Customized for one machine: **Lenovo IdeaPad Gaming 3 15IMH05** (DMI `82CG`, Intel UHD + Nvidia TU117M at `0000:01:00.0`), Arch Linux, `mkinitcpio`, Wayland with niri. Switching refuses to run on other machines unless `--any-machine` is given.
 

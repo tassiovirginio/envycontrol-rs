@@ -1,11 +1,13 @@
 # Maintainer: Tássio Virgínio
 # Local package: build from the working tree with `makepkg -si` inside packaging/arch/.
 pkgname=envycontrol-rs
-pkgver=3.5.2.r10.ge1cb823
+pkgver=1.0.0
 pkgrel=1
+# the project restarted its versions at 1.0.0 (they were 3.5.2.x): the epoch keeps upgrades monotonic
+epoch=1
 pkgdesc='GPU switching for the Lenovo IdeaPad Gaming 3 15IMH05 (Rust, Wayland/niri) with a tray icon'
 arch=('x86_64')
-url='https://github.com/bayasdev/envycontrol'
+url='https://github.com/tassiovirginio/envycontrol-rs'
 license=('MIT')
 depends=('polkit' 'mkinitcpio' 'systemd')
 makedepends=('cargo' 'git')
@@ -15,11 +17,12 @@ options=('!lto')
 
 _root="$startdir/../.."
 
-# Include the commit in the version so a stale .pkg.tar.zst left in this folder is
-# never reused (makepkg skips building when a package of the same version exists).
+# Version = the one in Cargo.toml plus the commit, so a stale .pkg.tar.zst left in this
+# folder is never reused (makepkg skips building when a package of the same version exists).
 pkgver() {
   cd "$_root"
-  printf '3.5.2.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+  printf '%s.r%s.g%s' "$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
 build() {

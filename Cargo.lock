@@ -249,8 +249,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "envycontrol"
-version = "3.5.2"
+name = "envycontrol-rs"
+version = "1.0.0"
 dependencies = [
  "clap",
  "ksni",

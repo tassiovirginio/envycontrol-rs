@@ -1,10 +1,11 @@
 [package]
-name = "envycontrol"
-version = "3.5.2"
+name = "envycontrol-rs"
+version = "1.0.0"
 edition = "2021"
-description = "Easy GPU switching for Nvidia Optimus laptops under Linux"
+description = "GPU mode switching (integrated / hybrid / nvidia) for an Nvidia Optimus laptop on Wayland, with a system tray"
 license = "MIT"
-repository = "http://github.com/bayasdev/envycontrol"
+repository = "https://github.com/tassiovirginio/envycontrol-rs"
+readme = "README.md"
 keywords = ["nvidia", "optimus", "prime", "gpu", "linux"]
 
 [dependencies]
