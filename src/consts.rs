@@ -121,3 +121,5 @@ pub const NVIDIA_RENDER_MARK: &str = r####"ENV{ID_PATH}=="pci-0000:01:00.0", SYM
 /// Turing (TU117M) reports "Runtime D3 status: Not supported" with the GSP firmware on,
 /// and never suspends. Without it the GPU enters fine-grained RTD3 and D3cold.
 pub const GSP_OFF: &str = "options nvidia NVreg_EnableGpuFirmware=0\n";
+
+pub const VENDOR_INTEL: &str = "0x8086";

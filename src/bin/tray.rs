@@ -25,23 +25,29 @@ fn envycontrol_bin() -> String {
         .unwrap_or_else(|| "envycontrol".into())
 }
 
-/// (configured, active) from `envycontrol --status`.
-/// "configured" is what the files say (next boot); "active" is what is running now.
-fn query_status() -> (Option<String>, Option<String>) {
-    let Some(out) = Command::new(envycontrol_bin()).arg("--status").output().ok().filter(|o| o.status.success())
-    else {
-        return (None, None);
-    };
-    parse_status(&String::from_utf8_lossy(&out.stdout))
+/// What `envycontrol --status` reports: "configured" is what the files say (next boot),
+/// "active" is what is running now, "gpu" is the dGPU runtime power state.
+#[derive(Default, Debug, PartialEq)]
+struct Status {
+    configured: Option<String>,
+    active: Option<String>,
+    gpu: Option<String>,
 }
 
-fn parse_status(text: &str) -> (Option<String>, Option<String>) {
+fn query_status() -> Status {
+    match Command::new(envycontrol_bin()).arg("--status").output() {
+        Ok(out) if out.status.success() => parse_status(&String::from_utf8_lossy(&out.stdout)),
+        _ => Status::default(),
+    }
+}
+
+fn parse_status(text: &str) -> Status {
     let field = |key: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(key))
             .map(|v| v.trim().to_string())
     };
-    (field("configured:"), field("active:"))
+    Status { configured: field("configured:"), active: field("active:"), gpu: field("gpu:") }
 }
 
 fn notify(summary: &str, body: &str) {
@@ -90,6 +96,8 @@ struct EnvyTray {
     mode: Option<String>,
     /// Mode the running system is really in.
     active: Option<String>,
+    /// dGPU runtime power state: absent, suspended, active...
+    gpu: Option<String>,
     /// Mode being applied right now, if any.
     switching: Option<String>,
 }
@@ -98,6 +106,16 @@ struct EnvyTray {
 static HANDLE: OnceLock<Handle<EnvyTray>> = OnceLock::new();
 
 impl EnvyTray {
+    fn from_status(s: Status) -> Self {
+        EnvyTray { mode: s.configured, active: s.active, gpu: s.gpu, switching: None }
+    }
+
+    fn apply(&mut self, s: Status) {
+        self.mode = s.configured;
+        self.active = s.active;
+        self.gpu = s.gpu;
+    }
+
     fn switch(&mut self, target: &'static str) {
         if self.switching.is_some() {
             return;
@@ -113,8 +131,7 @@ impl EnvyTray {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if ok {
-                let (_, active) = query_status();
-                let body = match active.as_deref() {
+                let body = match query_status().active.as_deref() {
                     Some(a) if a == target && target == "nvidia" => {
                         format!("{target} mode is active. Restart your session to render on the Nvidia GPU.")
                     }
@@ -125,11 +142,10 @@ impl EnvyTray {
             } else {
                 notify("EnvyControl", &format!("Failed to switch to {target} mode."));
             }
-            let (mode, active) = query_status();
+            let status = query_status();
             if let Some(h) = HANDLE.get() {
                 h.update(|t| {
-                    t.mode = mode;
-                    t.active = active;
+                    t.apply(status);
                     t.switching = None;
                 });
             }
@@ -154,9 +170,10 @@ impl Tray for EnvyTray {
     }
 
     fn title(&self) -> String {
+        let gpu = self.gpu.as_deref().map(|g| format!(", GPU {g}")).unwrap_or_default();
         match (&self.switching, &self.mode) {
             (Some(t), _) => format!("EnvyControl: switching to {t}..."),
-            (None, Some(m)) => format!("EnvyControl: {m} mode"),
+            (None, Some(m)) => format!("EnvyControl: {m} mode{gpu}"),
             _ => "EnvyControl".into(),
         }
     }
@@ -168,11 +185,12 @@ impl Tray for EnvyTray {
             .unwrap_or(0);
         let busy = self.switching.is_some();
 
+        let gpu = self.gpu.as_deref().map(|g| format!(" · GPU {g}")).unwrap_or_default();
         let mut items: Vec<MenuItem<Self>> = vec![StandardItem {
             label: match (&self.switching, &self.mode, &self.active) {
                 (Some(t), _, _) => format!("Switching to {t}..."),
-                (None, Some(m), Some(a)) if m != a => format!("Active: {a} (reboot to use {m})"),
-                (None, _, Some(a)) => format!("Active: {a}"),
+                (None, Some(m), Some(a)) if m != a => format!("Active: {a} (reboot to use {m}){gpu}"),
+                (None, _, Some(a)) => format!("Active: {a}{gpu}"),
                 _ => "Graphics mode".into(),
             },
             enabled: false,
@@ -198,6 +216,16 @@ impl Tray for EnvyTray {
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
+                label: "Refresh status".into(),
+                icon_name: "view-refresh".into(),
+                // the tray does not poll: re-read the state on demand
+                activate: Box::new(|this: &mut Self| this.apply(query_status())),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
                 label: "Quit".into(),
                 icon_name: "application-exit".into(),
                 activate: Box::new(|_| std::process::exit(0)),
@@ -210,8 +238,11 @@ impl Tray for EnvyTray {
 }
 
 fn main() {
-    let (mode, active) = query_status();
-    let tray = EnvyTray { mode, active, switching: None };
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("envycontrol-tray {} ({})", env!("CARGO_PKG_VERSION"), env!("ENVY_GIT"));
+        return;
+    }
+    let tray = EnvyTray { switching: None, ..EnvyTray::from_status(query_status()) };
     let handle = match tray.spawn() {
         Ok(h) => h,
         Err(e) => {
@@ -232,14 +263,23 @@ mod tests {
 
     #[test]
     fn parses_status_lines() {
-        let (c, a) = parse_status("configured: hybrid\nactive: integrated\n");
-        assert_eq!((c.as_deref(), a.as_deref()), (Some("hybrid"), Some("integrated")));
+        let s = parse_status("configured: hybrid\nactive: integrated\ngpu: suspended\n");
+        assert_eq!(s.configured.as_deref(), Some("hybrid"));
+        assert_eq!(s.active.as_deref(), Some("integrated"));
+        assert_eq!(s.gpu.as_deref(), Some("suspended"));
     }
 
     #[test]
     fn missing_fields_are_none() {
-        assert_eq!(parse_status(""), (None, None));
-        let (c, a) = parse_status("configured: nvidia\n");
-        assert_eq!((c.as_deref(), a), (Some("nvidia"), None));
+        assert_eq!(parse_status(""), Status::default());
+        let s = parse_status("configured: nvidia\n");
+        assert_eq!((s.configured.as_deref(), s.active, s.gpu), (Some("nvidia"), None, None));
+    }
+
+    #[test]
+    fn older_envycontrol_without_gpu_line_still_parses() {
+        let s = parse_status("configured: hybrid\nactive: hybrid\n");
+        assert_eq!(s.gpu, None);
+        assert_eq!(s.active.as_deref(), Some("hybrid"));
     }
 }

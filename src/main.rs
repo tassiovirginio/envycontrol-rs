@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 use std::thread::sleep;
 use std::time::Duration;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("ENVY_GIT"), ")");
 
 // ---------- logging ----------
 
@@ -69,9 +69,13 @@ struct Args {
     #[arg(short, long)]
     query: bool,
 
-    /// Print the configured and the currently active graphics mode
+    /// Print the configured mode, the active mode and the dGPU power state
     #[arg(long)]
     status: bool,
+
+    /// Diagnose the setup: mode, render node ownership, driver options, RTD3, niri config
+    #[arg(long)]
+    check: bool,
 
     /// Switch the graphics mode
     #[arg(short, long, value_name = "MODE", value_enum)]
@@ -192,6 +196,17 @@ fn dgpu_functions() -> Vec<PathBuf> {
 
 fn render_rule_targets_nvidia() -> bool {
     fs::read_to_string(RENDER_RULE_PATH).is_ok_and(|c| c.contains(NVIDIA_RENDER_MARK))
+}
+
+/// Runtime PM state of the dGPU: "absent" (removed from the bus), "suspended", "active", ...
+/// Reading `runtime_status` does not wake the GPU.
+fn gpu_power() -> String {
+    match dgpu_functions().first() {
+        None => "absent".into(),
+        Some(p) => fs::read_to_string(p.join("power/runtime_status"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".into()),
+    }
 }
 
 /// Mode described by the files on disk (what the next boot will use).
@@ -540,6 +555,248 @@ fn switch_mode(mode: Mode, args: &Args) {
     println!("      ignore-drm-device \"{IGNORE_NODE}\"");
 }
 
+// ---------- diagnostics ----------
+
+#[derive(Clone, Copy)]
+enum Level {
+    Pass,
+    Info,
+    Warn,
+    Fail,
+}
+
+struct Report {
+    failed: bool,
+}
+
+impl Report {
+    fn line(&mut self, level: Level, msg: impl AsRef<str>) {
+        let tag = match level {
+            Level::Pass => "[ ok ]",
+            Level::Info => "[info]",
+            Level::Warn => "[warn]",
+            Level::Fail => {
+                self.failed = true;
+                "[FAIL]"
+            }
+        };
+        println!("{tag} {}", msg.as_ref());
+    }
+}
+
+fn nvidia_params() -> Option<std::collections::HashMap<String, String>> {
+    let text = fs::read_to_string("/proc/driver/nvidia/params").ok()?;
+    Some(
+        text.lines()
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+            .collect(),
+    )
+}
+
+/// `NVreg_DynamicPowerManagement=0x0N` from the generated nvidia.conf.
+fn conf_dpm(conf: &str) -> Option<u8> {
+    let key = "NVreg_DynamicPowerManagement=0x0";
+    let i = conf.find(key)?;
+    conf[i + key.len()..].chars().next()?.to_digit(10).map(|d| d as u8)
+}
+
+fn conf_gsp_off(conf: &str) -> bool {
+    conf.contains("NVreg_EnableGpuFirmware=0")
+}
+
+fn vendor_name(vendor: &str) -> &str {
+    match vendor.trim() {
+        VENDOR_INTEL => "Intel",
+        VENDOR_NVIDIA => "Nvidia",
+        other => other,
+    }
+}
+
+/// Render nodes whose udev symlinks include /dev/dri/envy-render (must be exactly one).
+fn render_owners() -> Vec<String> {
+    let mut v = Vec::new();
+    for e in fs::read_dir("/dev/dri").into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("renderD") {
+            continue;
+        }
+        let out = Command::new("udevadm").args(["info", "-q", "symlink", "-n"]).arg(e.path()).output();
+        if out.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().any(|s| s == "dri/envy-render")) {
+            v.push(name);
+        }
+    }
+    v.sort();
+    v
+}
+
+fn node_vendor(node: &str) -> String {
+    fs::read_to_string(Path::new("/sys/class/drm").join(node).join("device/vendor"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Read-only health check. Returns false if something is broken.
+fn check() -> bool {
+    use Level::*;
+    let mut r = Report { failed: false };
+    let configured = configured_mode();
+    let active = active_mode();
+    let present = !dgpu_functions().is_empty();
+
+    r.line(Info, format!("envycontrol {VERSION}"));
+
+    let product = fs::read_to_string(DMI_PRODUCT_PATH).unwrap_or_default();
+    if product.trim() == DMI_PRODUCT {
+        r.line(Pass, format!("machine: Lenovo {DMI_PRODUCT} (IdeaPad Gaming 3 15IMH05)"));
+    } else {
+        r.line(Warn, format!("machine: '{}' is not the {DMI_PRODUCT} this build targets", product.trim()));
+    }
+
+    if configured == active {
+        r.line(Pass, format!("mode: {} (configured and active)", configured.as_str()));
+    } else {
+        r.line(
+            Warn,
+            format!(
+                "mode: configured {} but active {}: reboot, or for a render-device change log out of niri",
+                configured.as_str(),
+                active.as_str()
+            ),
+        );
+    }
+
+    // /dev/dri/envy-render: exactly one owner, and the right GPU for the mode
+    let want = if configured == Mode::Nvidia { VENDOR_NVIDIA } else { VENDOR_INTEL };
+    let owners = render_owners();
+    match owners.as_slice() {
+        [] => r.line(
+            Fail,
+            "envy-render: no render node claims it (run: udevadm trigger --subsystem-match=drm --action=change)",
+        ),
+        [node] => {
+            let v = node_vendor(node);
+            if v == want {
+                r.line(Pass, format!("envy-render -> {node} ({}), as the {} mode wants", vendor_name(&v), configured.as_str()));
+            } else {
+                r.line(
+                    Fail,
+                    format!(
+                        "envy-render -> {node} ({}) but {} mode wants {}",
+                        vendor_name(&v),
+                        configured.as_str(),
+                        vendor_name(want)
+                    ),
+                );
+            }
+        }
+        many => r.line(Fail, format!("envy-render is claimed by {} nodes ({}): the udev rule matches too much", many.len(), many.join(", "))),
+    }
+
+    // envy-ignore: present while the dGPU is on the bus and not rendering
+    let ignore = exists(IGNORE_NODE);
+    match (configured == Mode::Nvidia, ignore, present) {
+        (true, true, _) => r.line(Fail, "envy-ignore exists in nvidia mode: niri would ignore the GPU it renders on"),
+        (true, false, _) => r.line(Pass, "envy-ignore absent, as in nvidia mode"),
+        (false, true, _) => r.line(Pass, "envy-ignore present: niri is told not to open the Nvidia card"),
+        (false, false, true) => r.line(Fail, "envy-ignore missing although the Nvidia GPU is present: niri will open it"),
+        (false, false, false) => r.line(Info, "envy-ignore absent: Nvidia GPU is off the bus"),
+    }
+
+    // driver options vs what is configured
+    if configured != Mode::Integrated {
+        let conf = fs::read_to_string(MODESET_PATH).unwrap_or_default();
+        match nvidia_params() {
+            None => r.line(Info, "nvidia module not loaded"),
+            Some(p) => {
+                let loaded_gsp_off = p.get("EnableGpuFirmware").map(|v| v == "0").unwrap_or(false);
+                if conf_gsp_off(&conf) == loaded_gsp_off {
+                    r.line(Pass, format!("driver: GSP firmware {} as configured", if loaded_gsp_off { "off" } else { "on" }));
+                } else {
+                    r.line(
+                        Fail,
+                        format!(
+                            "driver: nvidia.conf wants GSP {} but the loaded module has EnableGpuFirmware={} (stale install or modules not reloaded: reboot)",
+                            if conf_gsp_off(&conf) { "off" } else { "on" },
+                            p.get("EnableGpuFirmware").map(String::as_str).unwrap_or("?")
+                        ),
+                    );
+                }
+                let loaded_dpm = p.get("DynamicPowerManagement").and_then(|v| v.parse::<u8>().ok());
+                if conf_dpm(&conf) == loaded_dpm {
+                    r.line(Pass, format!("driver: DynamicPowerManagement={} as configured", loaded_dpm.map(|d| d.to_string()).unwrap_or_default()));
+                } else {
+                    r.line(
+                        Fail,
+                        format!("driver: DynamicPowerManagement is {:?} but nvidia.conf says {:?}", loaded_dpm, conf_dpm(&conf)),
+                    );
+                }
+            }
+        }
+    }
+
+    // runtime D3 and the actual power state (the point of hybrid mode)
+    if configured == Mode::Hybrid && present {
+        let status = fs::read_dir("/proc/driver/nvidia/gpus")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .find_map(|d| fs::read_to_string(d.path().join("power")).ok())
+            .and_then(|t| t.lines().find(|l| l.starts_with("Runtime D3 status:")).map(|l| l.trim_start_matches("Runtime D3 status:").trim().to_string()));
+        match status.as_deref() {
+            Some(s) if s.starts_with("Enabled") => r.line(Pass, format!("runtime D3: {s}")),
+            Some(s) => r.line(Fail, format!("runtime D3: {s} (the GPU will not suspend)")),
+            None => r.line(Info, "runtime D3: no /proc/driver/nvidia entry"),
+        }
+        let power = gpu_power();
+        let users = nvidia_users();
+        if power == "suspended" {
+            r.line(Pass, "dGPU power: suspended (D3cold)");
+        } else if users.is_empty() {
+            r.line(Warn, format!("dGPU power: {power} with nobody using it (it suspends a few seconds after the last use)"));
+        } else {
+            let list: Vec<String> = users.iter().map(|(p, c)| format!("{c} ({p})")).collect();
+            r.line(Warn, format!("dGPU power: {power}, in use by {}", list.join(", ")));
+        }
+    } else if configured == Mode::Nvidia {
+        r.line(Info, "dGPU power: always active in nvidia mode");
+    } else if configured == Mode::Integrated {
+        r.line(if present { Warn } else { Pass }, format!("dGPU: {}", if present { "still on the bus (reboot or --live pending)" } else { "off the bus" }));
+    }
+
+    // niri must point at the stable symlinks
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cfg = Path::new(&home).join(".config/niri/config.kdl");
+    match fs::read_to_string(&cfg) {
+        Err(_) => r.line(Info, format!("niri: {} not readable, skipped", cfg.display())),
+        Ok(text) => {
+            let has = |needle: String| text.lines().any(|l| l.trim() == needle);
+            let render = has(format!("render-drm-device \"{RENDER_NODE}\""));
+            let ignore = has(format!("ignore-drm-device \"{IGNORE_NODE}\""));
+            if render && ignore {
+                r.line(Pass, "niri config: render-drm-device and ignore-drm-device set");
+            } else {
+                r.line(
+                    Warn,
+                    format!(
+                        "niri config: missing {}{}in the debug {{ }} block of {}",
+                        if render { "" } else { "render-drm-device " },
+                        if ignore { "" } else { "ignore-drm-device " },
+                        cfg.display()
+                    ),
+                );
+            }
+        }
+    }
+
+    if r.failed {
+        println!("Result: problems found");
+    } else {
+        println!("Result: everything looks right");
+    }
+    !r.failed
+}
+
 // ---------- main ----------
 
 fn main() {
@@ -557,7 +814,11 @@ fn main() {
     if args.status {
         println!("configured: {}", configured_mode().as_str());
         println!("active: {}", active_mode().as_str());
+        println!("gpu: {}", gpu_power());
         return;
+    }
+    if args.check {
+        process::exit(if check() { 0 } else { 1 });
     }
 
     if let Some(mode) = args.switch {
@@ -654,6 +915,25 @@ mod tests {
         let hybrid = desired_files(Mode::Hybrid, 2);
         let rule = content(&hybrid, RENDER_RULE_PATH).unwrap();
         assert_eq!(rule.matches("dri/envy-render").count(), 1);
+    }
+
+    #[test]
+    fn parses_the_generated_nvidia_conf() {
+        for rtd3 in 0..=3u8 {
+            let f = desired_files(Mode::Hybrid, rtd3);
+            let conf = content(&f, MODESET_PATH).unwrap();
+            assert_eq!(conf_dpm(conf), Some(rtd3));
+            assert_eq!(conf_gsp_off(conf), rtd3 > 0);
+        }
+        assert_eq!(conf_dpm(""), None);
+        assert!(!conf_gsp_off("options nvidia NVreg_EnableGpuFirmware=1"));
+    }
+
+    #[test]
+    fn vendor_names() {
+        assert_eq!(vendor_name("0x8086\n"), "Intel");
+        assert_eq!(vendor_name(VENDOR_NVIDIA), "Nvidia");
+        assert_eq!(vendor_name("0x1002"), "0x1002");
     }
 
     #[test]

@@ -6,7 +6,7 @@ Customized for one machine: **Lenovo IdeaPad Gaming 3 15IMH05** (DMI `82CG`, Int
 
 Two binaries:
 
-- `envycontrol`: the CLI (`-q`, `-s {integrated,hybrid,nvidia}`, `--status`, `--live`, `--rtd3 {0..3}` (default 2), `--reset`, `--any-machine`, `--verbose`).
+- `envycontrol`: the CLI (`-q`, `-s {integrated,hybrid,nvidia}`, `--status` (configured mode, active mode, dGPU power state), `--check` (diagnostics), `--live`, `--rtd3 {0..3}` (default 2), `--reset`, `--any-machine`, `--verbose`).
 - `envycontrol-tray`: system tray icon (StatusNotifierItem) with a menu to switch modes. Uses `pkexec` for root.
 
 Modes (config is written at once; with `--live` (the tray uses it) integrated <-> hybrid is applied without rebooting by removing the dGPU from the PCI bus or rescanning it. If the Nvidia modules are in use it falls back to "reboot needed"; `nvidia` needs a niri session restart):
@@ -31,7 +31,7 @@ cargo build --release
 sudo install -Dm755 target/release/envycontrol target/release/envycontrol-tray /usr/local/bin/
 ```
 
-`--status` prints both the configured mode (files, next boot) and the active one (what is running); the tray shows both. A switch is transactional: if writing files or `mkinitcpio` fails, the previous files are restored. The initramfs is rebuilt only when `/etc/modprobe.d/{blacklist-nvidia,nvidia}.conf` change (udev rules do not go into it), so hybrid <-> nvidia with the same `--rtd3` skips it. A lock (`/run/envycontrol.lock`) prevents concurrent switches.
+`--status` prints the configured mode (files, next boot), the active one (what is running) and the dGPU runtime power state; the tray shows all three and has a "Refresh status" item (it does not poll). `--version` includes the git revision, so you can tell which build is installed. `--check` is a read-only health check that reports `[ ok ]`/`[warn]`/`[FAIL]` for: the machine model, configured vs active mode, which render node owns `/dev/dri/envy-render`, the `envy-ignore` symlink, driver options (GSP, RTD3) vs `nvidia.conf`, `Runtime D3` status, the real power state of the dGPU (and who keeps it awake), and the niri config lines. It exits 1 on a `[FAIL]`. A switch is transactional: if writing files or `mkinitcpio` fails, the previous files are restored. The initramfs is rebuilt only when `/etc/modprobe.d/{blacklist-nvidia,nvidia}.conf` change (udev rules do not go into it), so hybrid <-> nvidia with the same `--rtd3` skips it. A lock (`/run/envycontrol.lock`) prevents concurrent switches.
 
 ### Arch package
 
