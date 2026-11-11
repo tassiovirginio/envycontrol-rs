@@ -191,7 +191,7 @@ fn dgpu_functions() -> Vec<PathBuf> {
 }
 
 fn render_rule_targets_nvidia() -> bool {
-    fs::read_to_string(RENDER_RULE_PATH).is_ok_and(|c| c.contains(VENDOR_NVIDIA))
+    fs::read_to_string(RENDER_RULE_PATH).is_ok_and(|c| c.contains(NVIDIA_RENDER_MARK))
 }
 
 /// Mode described by the files on disk (what the next boot will use).
@@ -357,7 +357,14 @@ fn rebuild_initramfs() -> bool {
 // ---------- modes ----------
 
 fn desired_files(mode: Mode, rtd3: u8) -> Vec<(&'static str, String)> {
-    let render = |vendor: &str| (RENDER_RULE_PATH, RENDER_RULE.replacen("{}", vendor, 1));
+    // render node symlink for niri; unless Nvidia renders, also hide its card from niri
+    let render = |vendor: &str| {
+        let mut rule = RENDER_RULE.replacen("{}", vendor, 1);
+        if vendor != VENDOR_NVIDIA {
+            rule.push_str(IGNORE_RULE);
+        }
+        (RENDER_RULE_PATH, rule)
+    };
     match mode {
         Mode::Integrated => vec![
             // the compositor must keep rendering on the Intel GPU
@@ -512,9 +519,9 @@ fn switch_mode(mode: Mode, args: &Args) {
     } else {
         println!("Please reboot your computer for changes to take effect!");
     }
-    println!(
-        "niri: make sure ~/.config/niri/config.kdl has  debug {{ render-drm-device \"{RENDER_NODE}\" }}"
-    );
+    println!("niri: make sure ~/.config/niri/config.kdl has in its debug {{ }} block:");
+    println!("      render-drm-device \"{RENDER_NODE}\"");
+    println!("      ignore-drm-device \"{IGNORE_NODE}\"");
 }
 
 // ---------- main ----------

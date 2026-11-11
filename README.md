@@ -15,11 +15,12 @@ Modes (config is written at once; with `--live` (the tray uses it) integrated <-
 - `hybrid`: nvidia loaded with `modeset=1` and fine-grained RTD3; Intel renders.
 - `nvidia`: same as hybrid, but the Nvidia GPU is the compositor render device.
 
-The compositor render device is a stable symlink, `/dev/dri/envy-render`, created by a udev rule that every mode rewrites. Add this once to `~/.config/niri/config.kdl`:
+The compositor render device is a stable symlink, `/dev/dri/envy-render`, created by a udev rule that every mode rewrites. In integrated/hybrid the same rule also creates `/dev/dri/envy-ignore` (the Nvidia card) so niri never opens `/dev/nvidia*`, which keeps the GPU removable and lets it runtime-suspend; in nvidia mode that symlink does not exist. Add this once to `~/.config/niri/config.kdl`:
 
 ```kdl
 debug {
     render-drm-device "/dev/dri/envy-render"
+    ignore-drm-device "/dev/dri/envy-ignore"
 }
 ```
 

@@ -101,3 +101,14 @@ pub const LOCK_PATH: &str = "/run/envycontrol.lock";
 /// PCIe root port in front of the dGPU. It sits in D3cold while the GPU is
 /// gone, and must be woken up before a rescan can see the GPU again.
 pub const DGPU_BRIDGE: &str = "/sys/bus/pci/devices/0000:00:01.0";
+
+/// Stable path to the Nvidia DRM card, present only in integrated/hybrid mode.
+/// niri is told to ignore it (`ignore-drm-device`) so it never opens /dev/nvidia*,
+/// which keeps the GPU free to runtime-suspend or to be removed.
+pub const IGNORE_NODE: &str = "/dev/dri/envy-ignore";
+pub const IGNORE_RULE: &str = r####"
+# niri must not open the Nvidia card unless it is the render device
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", SUBSYSTEMS=="pci", ATTRS{vendor}=="0x10de", SYMLINK+="dri/envy-ignore"
+"####;
+/// Line of the render rule that exists only in nvidia mode.
+pub const NVIDIA_RENDER_MARK: &str = r####"ATTRS{vendor}=="0x10de", SYMLINK+="dri/envy-render""####;
