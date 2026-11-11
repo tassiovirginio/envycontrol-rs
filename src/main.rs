@@ -377,6 +377,23 @@ fn desired_files(mode: Mode, rtd3: u8) -> Vec<(&'static str, String)> {
     }
 }
 
+/// Processes that have an /dev/nvidia* device open. Removing the GPU while any exists
+/// blocks forever in the kernel (the driver waits for the usage count to drop).
+fn nvidia_users() -> Vec<(u32, String)> {
+    let mut v = Vec::new();
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let uses = fs::read_dir(e.path().join("fd")).into_iter().flatten().flatten().any(|fd| {
+            fs::read_link(fd.path()).is_ok_and(|t| t.to_string_lossy().starts_with("/dev/nvidia"))
+        });
+        if uses {
+            let comm = fs::read_to_string(e.path().join("comm")).unwrap_or_default();
+            v.push((pid, comm.trim().to_string()));
+        }
+    }
+    v
+}
+
 const NVIDIA_MODULES: [&str; 5] = ["nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia", "i2c_nvidia_gpu"];
 
 /// Best effort: make the running system match `target` without a reboot.
@@ -385,16 +402,23 @@ fn live_apply(target: Mode) {
     run(&["udevadm", "control", "--reload"]);
     match target {
         Mode::Integrated => {
-            let loaded: Vec<&str> = NVIDIA_MODULES
-                .iter()
-                .copied()
-                .filter(|m| exists(&format!("/sys/module/{m}")))
-                .collect();
-            if !loaded.is_empty() {
+            let users = nvidia_users();
+            if !users.is_empty() {
+                let list: Vec<String> = users.iter().map(|(p, c)| format!("{c} ({p})")).collect();
+                warn!("The Nvidia GPU is in use by: {}", list.join(", "));
+                warn!("Not removing it now; that would hang. Close them or reboot.");
+                return;
+            }
+            let loaded = || -> Vec<&'static str> {
+                NVIDIA_MODULES.iter().copied().filter(|m| exists(&format!("/sys/module/{m}"))).collect()
+            };
+            if !loaded().is_empty() {
                 let mut cmd = vec!["modprobe", "-r"];
-                cmd.extend(&loaded);
-                if !run(&cmd) {
-                    warn!("Nvidia modules are in use, cannot power off the GPU now");
+                cmd.extend(loaded());
+                run(&cmd);
+                // modprobe -r can exit 0 with modules still loaded: check for real
+                if !loaded().is_empty() {
+                    warn!("Nvidia modules are still loaded ({}), cannot power off the GPU now", loaded().join(", "));
                     return;
                 }
             }
