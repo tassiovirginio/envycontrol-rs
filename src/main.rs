@@ -77,6 +77,12 @@ struct Args {
     #[arg(long)]
     check: bool,
 
+    /// Run a command on the Nvidia GPU (PRIME render offload, like `prime-run`).
+    /// Needs hybrid mode; no root. Everything after --run is the command:
+    /// envycontrol --run glxgears -info
+    #[arg(long, value_name = "COMMAND", num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+    run: Option<Vec<String>>,
+
     /// Switch the graphics mode
     #[arg(short, long, value_name = "MODE", value_enum)]
     switch: Option<Mode>,
@@ -555,6 +561,38 @@ fn switch_mode(mode: Mode, args: &Args) {
     println!("      ignore-drm-device \"{IGNORE_NODE}\"");
 }
 
+// ---------- run on the Nvidia GPU ----------
+
+/// PRIME render offload environment, the same variables Arch's `prime-run` sets:
+/// OpenGL (GLX) and Vulkan are sent to the Nvidia GPU while the compositor stays on Intel.
+const OFFLOAD_ENV: [(&str, &str); 3] = [
+    ("__NV_PRIME_RENDER_OFFLOAD", "1"),
+    ("__GLX_VENDOR_LIBRARY_NAME", "nvidia"),
+    ("__VK_LAYER_NV_optimus", "NVIDIA_only"),
+];
+
+/// Replaces this process with `cmd` running on the Nvidia GPU. Never returns.
+fn run_on_nvidia(cmd: &[String]) -> ! {
+    use std::os::unix::process::CommandExt;
+    let Some((prog, rest)) = cmd.split_first() else {
+        die("--run needs a command, for example: envycontrol --run glxgears");
+    };
+    match active_mode() {
+        Mode::Integrated => die(
+            "The Nvidia GPU is off (integrated mode). Switch to hybrid first: sudo envycontrol -s hybrid --live",
+        ),
+        Mode::Nvidia => info!("nvidia mode: the compositor already renders on the Nvidia GPU"),
+        Mode::Hybrid => info!("hybrid mode: offloading '{prog}' to the Nvidia GPU"),
+    }
+    let mut c = Command::new(prog);
+    c.args(rest);
+    for (k, v) in OFFLOAD_ENV {
+        c.env(k, v);
+    }
+    let err = c.exec(); // only returns on failure
+    die(&format!("Could not run '{prog}': {err}"));
+}
+
 // ---------- diagnostics ----------
 
 #[derive(Clone, Copy)]
@@ -820,6 +858,9 @@ fn main() {
     if args.check {
         process::exit(if check() { 0 } else { 1 });
     }
+    if let Some(cmd) = &args.run {
+        run_on_nvidia(cmd);
+    }
 
     if let Some(mode) = args.switch {
         assert_root();
@@ -934,6 +975,24 @@ mod tests {
         assert_eq!(vendor_name("0x8086\n"), "Intel");
         assert_eq!(vendor_name(VENDOR_NVIDIA), "Nvidia");
         assert_eq!(vendor_name("0x1002"), "0x1002");
+    }
+
+    #[test]
+    fn run_takes_everything_after_it_as_the_command() {
+        let a = Args::try_parse_from(["envycontrol", "--run", "echo", "-n", "hi"]).unwrap();
+        assert_eq!(a.run.as_deref(), Some(&["echo".to_string(), "-n".into(), "hi".into()][..]));
+        let a = Args::try_parse_from(["envycontrol", "--verbose", "--run", "glxgears", "-info"]).unwrap();
+        assert!(a.verbose);
+        assert_eq!(a.run.unwrap(), ["glxgears", "-info"]);
+        assert!(Args::try_parse_from(["envycontrol", "-q"]).unwrap().run.is_none());
+    }
+
+    #[test]
+    fn offload_env_matches_prime_run() {
+        let get = |k: &str| OFFLOAD_ENV.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
+        assert_eq!(get("__NV_PRIME_RENDER_OFFLOAD"), Some("1"));
+        assert_eq!(get("__GLX_VENDOR_LIBRARY_NAME"), Some("nvidia"));
+        assert_eq!(get("__VK_LAYER_NV_optimus"), Some("NVIDIA_only"));
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::time::Duration;
 const MODES: [(&str, &str, &[u8]); 3] = [
     ("integrated", "Integrated (iGPU only)", include_bytes!("../../assets/menu-intel.png").as_slice()),
     ("hybrid", "Hybrid (on demand)", include_bytes!("../../assets/menu-hybrid.png").as_slice()),
-    ("nvidia", "Nvidia (dGPU only)", include_bytes!("../../assets/menu-nvidia.png").as_slice()),
+    ("nvidia", "Nvidia (dGPU only, HDMI-on)", include_bytes!("../../assets/menu-nvidia.png").as_slice()),
 ];
 
 /// Prefer the `envycontrol` sitting next to this binary, otherwise rely on PATH.
