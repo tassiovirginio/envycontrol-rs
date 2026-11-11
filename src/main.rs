@@ -409,7 +409,26 @@ fn live_apply(target: Mode) {
         }
         Mode::Hybrid | Mode::Nvidia => {
             if dgpu_functions().is_empty() {
-                if let Err(e) = fs::write(PCI_RESCAN, "1") {
+                // the root port is in D3cold: wake it (this powers the slot back on)
+                // before scanning, otherwise config reads return 0xffff
+                let bridge = Path::new(DGPU_BRIDGE);
+                if let Err(e) = fs::write(bridge.join("power/control"), "on") {
+                    warn!("Could not wake the PCIe bridge: {e}");
+                }
+                for _ in 0..30 {
+                    let st = fs::read_to_string(bridge.join("power/runtime_status")).unwrap_or_default();
+                    if st.trim() == "active" {
+                        break;
+                    }
+                    sleep(Duration::from_millis(100));
+                }
+                sleep(Duration::from_millis(500)); // let the slot power rails settle
+                let rescan = if bridge.join("rescan").exists() {
+                    bridge.join("rescan")
+                } else {
+                    PathBuf::from(PCI_RESCAN)
+                };
+                if let Err(e) = fs::write(&rescan, "1") {
                     error!("PCI rescan failed: {e}");
                     return;
                 }
@@ -420,12 +439,21 @@ fn live_apply(target: Mode) {
                     sleep(Duration::from_millis(100));
                 }
                 if dgpu_functions().is_empty() {
+                    // fall back to a full-bus rescan before giving up
+                    let _ = fs::write(PCI_RESCAN, "1");
+                    sleep(Duration::from_secs(1));
+                }
+                if dgpu_functions().is_empty() {
                     error!("The Nvidia GPU did not show up after a PCI rescan");
+                    // let the bridge sleep again
+                    let _ = fs::write(bridge.join("power/control"), "auto");
                     return;
                 }
                 run(&["udevadm", "settle"]);
             }
             run(&["modprobe", "nvidia_drm"]);
+            // runtime PM (RTD3) is in charge of the bridge again
+            let _ = fs::write(Path::new(DGPU_BRIDGE).join("power/control"), "auto");
             systemctl_persistenced(&["start"], "started");
             // re-evaluate /dev/dri/envy-render for the existing DRM devices
             run(&["udevadm", "trigger", "--subsystem-match=drm", "--action=change"]);

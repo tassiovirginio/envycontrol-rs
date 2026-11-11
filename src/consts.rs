@@ -97,3 +97,7 @@ pub const PCI_RESCAN: &str = "/sys/bus/pci/rescan";
 /// All functions of the dGPU (GPU 0, audio 1, ...) share this prefix.
 pub const DGPU_SLOT: &str = "0000:01:00.";
 pub const LOCK_PATH: &str = "/run/envycontrol.lock";
+
+/// PCIe root port in front of the dGPU. It sits in D3cold while the GPU is
+/// gone, and must be woken up before a rescan can see the GPU again.
+pub const DGPU_BRIDGE: &str = "/sys/bus/pci/devices/0000:00:01.0";
