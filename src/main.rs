@@ -401,7 +401,8 @@ fn nvidia_users() -> Vec<(u32, String)> {
     v
 }
 
-const NVIDIA_MODULES: [&str; 5] = ["nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia", "i2c_nvidia_gpu"];
+// unload order: dependents first
+const NVIDIA_MODULES: [&str; 5] = ["nvidia_drm", "nvidia_uvm", "nvidia_modeset", "nvidia", "i2c_nvidia_gpu"];
 
 /// Best effort: make the running system match `target` without a reboot.
 fn live_apply(target: Mode) {
@@ -416,16 +417,12 @@ fn live_apply(target: Mode) {
                 warn!("Not removing it now; that would hang. Close them or reboot.");
                 return;
             }
-            let loaded = || -> Vec<&'static str> {
-                NVIDIA_MODULES.iter().copied().filter(|m| exists(&format!("/sys/module/{m}"))).collect()
-            };
-            if !loaded().is_empty() {
-                let mut cmd = vec!["modprobe", "-r"];
-                cmd.extend(loaded());
-                run(&cmd);
-                // modprobe -r can exit 0 with modules still loaded: check for real
-                if !loaded().is_empty() {
-                    warn!("Nvidia modules are still loaded ({}), cannot power off the GPU now", loaded().join(", "));
+            // `modprobe -r` is useless here: the integrated config has `alias nvidia off`,
+            // so it resolves to a module that does not exist and exits 0 doing nothing.
+            // rmmod takes the exact module name.
+            for m in NVIDIA_MODULES {
+                if exists(&format!("/sys/module/{m}")) && !run(&["rmmod", m]) {
+                    warn!("Could not unload {m}, cannot power off the GPU now");
                     return;
                 }
             }
