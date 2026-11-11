@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=EnvyControl
+Comment=Switch between integrated, hybrid and Nvidia graphics
+Exec=envycontrol-tray
+Icon=video-display
+Categories=System;Settings;
+Terminal=false

@@ -91,3 +91,9 @@ SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", SUBSYSTEMS=="pci", ATTRS{vendor}=="{}
 "####;
 pub const VENDOR_INTEL: &str = "0x8086";
 pub const VENDOR_NVIDIA: &str = "0x10de";
+
+pub const PCI_DEVICES: &str = "/sys/bus/pci/devices";
+pub const PCI_RESCAN: &str = "/sys/bus/pci/rescan";
+/// All functions of the dGPU (GPU 0, audio 1, ...) share this prefix.
+pub const DGPU_SLOT: &str = "0000:01:00.";
+pub const LOCK_PATH: &str = "/run/envycontrol.lock";

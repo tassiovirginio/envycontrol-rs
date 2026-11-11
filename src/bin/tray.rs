@@ -25,11 +25,20 @@ fn envycontrol_bin() -> String {
         .unwrap_or_else(|| "envycontrol".into())
 }
 
-fn query_mode() -> Option<String> {
-    let out = Command::new(envycontrol_bin()).arg("-q").output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+/// (configured, active) from `envycontrol --status`.
+/// "configured" is what the files say (next boot); "active" is what is running now.
+fn query_status() -> (Option<String>, Option<String>) {
+    let Some(out) = Command::new(envycontrol_bin()).arg("--status").output().ok().filter(|o| o.status.success())
+    else {
+        return (None, None);
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(|v| v.trim().to_string())
+    };
+    (field("configured:"), field("active:"))
 }
 
 fn notify(summary: &str, body: &str) {
@@ -74,12 +83,12 @@ fn draw_icon(size: i32, (r, g, b): (u8, u8, u8)) -> ksni::Icon {
 }
 
 struct EnvyTray {
-    /// Current mode as reported by `envycontrol -q`.
+    /// Mode configured on disk, as reported by `envycontrol --status`.
     mode: Option<String>,
+    /// Mode the running system is really in.
+    active: Option<String>,
     /// Mode being applied right now, if any.
     switching: Option<String>,
-    /// Set after a successful switch: the new mode is active only after a reboot.
-    pending: Option<String>,
     refresh: Arc<Mutex<bool>>,
 }
 
@@ -92,15 +101,20 @@ impl EnvyTray {
         *self.refresh.lock().unwrap() = true;
         thread::spawn(move || {
             let ok = Command::new("pkexec")
-                .args([&envycontrol_bin(), "-s", target])
+                .args([&envycontrol_bin(), "-s", target, "--live"])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
             if ok {
-                notify(
-                    "EnvyControl",
-                    &format!("Switched to {target} mode. Reboot to apply the change."),
-                );
+                let (_, active) = query_status();
+                let body = match active.as_deref() {
+                    Some(a) if a == target && target == "nvidia" => {
+                        format!("{target} mode is active. Restart your session to render on the Nvidia GPU.")
+                    }
+                    Some(a) if a == target => format!("Switched to {target} mode."),
+                    _ => format!("Switched to {target} mode. Reboot to apply the change."),
+                };
+                notify("EnvyControl", &body);
             } else {
                 notify("EnvyControl", &format!("Failed to switch to {target} mode."));
             }
@@ -143,9 +157,10 @@ impl Tray for EnvyTray {
         let busy = self.switching.is_some();
 
         let mut items: Vec<MenuItem<Self>> = vec![StandardItem {
-            label: match (&self.switching, &self.pending) {
-                (Some(t), _) => format!("Switching to {t}..."),
-                (None, Some(p)) => format!("Reboot needed to use {p} mode"),
+            label: match (&self.switching, &self.mode, &self.active) {
+                (Some(t), _, _) => format!("Switching to {t}..."),
+                (None, Some(m), Some(a)) if m != a => format!("Active: {a} (reboot to use {m})"),
+                (None, _, Some(a)) => format!("Active: {a}"),
                 _ => "Graphics mode".into(),
             },
             enabled: false,
@@ -183,10 +198,11 @@ impl Tray for EnvyTray {
 }
 
 fn main() {
+    let (mode, active) = query_status();
     let tray = EnvyTray {
-        mode: query_mode(),
+        mode,
+        active,
         switching: None,
-        pending: None,
         refresh: Arc::new(Mutex::new(false)),
     };
     let refresh = tray.refresh.clone();
@@ -205,14 +221,13 @@ fn main() {
         if result.is_none() && !force {
             continue;
         }
-        let mode = query_mode();
+        let (mode, active) = query_status();
         if handle
             .update(|t| {
                 t.mode = mode;
-                if let Some((target, ok)) = result {
+                t.active = active;
+                if result.is_some() {
                     t.switching = None;
-                    // files change right away, but the GPU state only after reboot
-                    t.pending = ok.then(|| target.to_string());
                 }
             })
             .is_none()

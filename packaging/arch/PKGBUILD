@@ -1,0 +1,30 @@
+# Maintainer: Tássio Virgínio
+# Local package: build from the working tree with `makepkg -si` inside packaging/arch/.
+pkgname=envycontrol-rs
+pkgver=3.5.2
+pkgrel=1
+pkgdesc='GPU switching for the Lenovo IdeaPad Gaming 3 15IMH05 (Rust, Wayland/niri) with a tray icon'
+arch=('x86_64')
+url='https://github.com/bayasdev/envycontrol'
+license=('MIT')
+depends=('polkit' 'mkinitcpio' 'systemd')
+makedepends=('cargo')
+provides=('envycontrol')
+conflicts=('envycontrol')
+options=('!lto')
+
+_root="$startdir/../.."
+
+build() {
+  cd "$_root"
+  cargo build --release --locked --target-dir "$srcdir/target"
+}
+
+package() {
+  cd "$_root"
+  install -Dm755 "$srcdir/target/release/envycontrol" "$pkgdir/usr/bin/envycontrol"
+  install -Dm755 "$srcdir/target/release/envycontrol-tray" "$pkgdir/usr/bin/envycontrol-tray"
+  install -Dm644 packaging/org.envycontrol.policy "$pkgdir/usr/share/polkit-1/actions/org.envycontrol.policy"
+  install -Dm644 packaging/envycontrol-tray.desktop "$pkgdir/usr/share/applications/envycontrol-tray.desktop"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

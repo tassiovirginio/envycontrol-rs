@@ -7,10 +7,14 @@ use clap::{CommandFactory, Parser, ValueEnum};
 use consts::*;
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+use std::thread::sleep;
+use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -24,6 +28,9 @@ fn verbose() -> bool {
 
 macro_rules! info {
     ($($arg:tt)*) => { if verbose() { eprintln!("INFO: {}", format!($($arg)*)); } };
+}
+macro_rules! warn {
+    ($($arg:tt)*) => { eprintln!("WARNING: {}", format!($($arg)*)) };
 }
 macro_rules! error {
     ($($arg:tt)*) => { eprintln!("ERROR: {}", format!($($arg)*)) };
@@ -58,13 +65,22 @@ struct Args {
     #[arg(short = 'v', long = "version", action = clap::ArgAction::Version)]
     _version: Option<bool>,
 
-    /// Query the current graphics mode
+    /// Query the configured graphics mode
     #[arg(short, long)]
     query: bool,
+
+    /// Print the configured and the currently active graphics mode
+    #[arg(long)]
+    status: bool,
 
     /// Switch the graphics mode
     #[arg(short, long, value_name = "MODE", value_enum)]
     switch: Option<Mode>,
+
+    /// After switching, apply the change without rebooting when possible
+    /// (PCI rescan / remove of the dGPU). Falls back to "reboot needed".
+    #[arg(long)]
+    live: bool,
 
     /// PCI-Express Runtime D3 level for hybrid/nvidia mode: 0 (off), 1, 2 (fine-grained,
     /// supported by this Turing GPU), 3
@@ -110,6 +126,23 @@ fn assert_machine(any: bool) {
     }
 }
 
+static LOCK: OnceLock<fs::File> = OnceLock::new();
+
+/// Only one mutating envycontrol at a time (tray + terminal, double clicks...).
+fn acquire_lock() {
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(LOCK_PATH)
+        .unwrap_or_else(|e| die(&format!("Cannot open lock file {LOCK_PATH}: {e}")));
+    // SAFETY: the fd is valid for the lifetime of `f`.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        die("Another envycontrol operation is already in progress");
+    }
+    let _ = LOCK.set(f); // keeps the lock until the process exits
+}
+
 /// Run a command, silencing its output unless verbose. Returns true on exit status 0.
 fn run(cmd: &[&str]) -> bool {
     let mut c = Command::new(cmd[0]);
@@ -130,42 +163,39 @@ fn exists(p: &str) -> bool {
     Path::new(p).exists()
 }
 
-/// Write `content` atomically (tmp + rename). Aborts on failure.
-fn create_file(path: &str, content: &str) {
-    let tmp = format!("{path}.envycontrol-tmp");
-    let res = (|| -> io::Result<()> {
-        if let Some(parent) = Path::new(path).parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&tmp, content)?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
-        fs::rename(&tmp, path)
-    })();
-    if let Err(e) = res {
-        let _ = fs::remove_file(&tmp);
-        die(&format!("Failed to create file '{path}': {e}"));
-    }
-    info!("Created file {path}");
-    if verbose() {
-        println!("{content}");
-    }
-}
-
-fn systemctl_persistenced(action: &str) {
-    if run(&["systemctl", action, "nvidia-persistenced.service"]) {
-        println!("Successfully {action}d nvidia-persistenced.service");
+fn systemctl_persistenced(args: &[&str], done: &str) {
+    let mut cmd = vec!["systemctl"];
+    cmd.extend_from_slice(args);
+    cmd.push("nvidia-persistenced.service");
+    if run(&cmd) {
+        println!("Successfully {done} nvidia-persistenced.service");
     } else {
-        error!("An error ocurred while {action}ing nvidia-persistenced.service");
+        error!("An error ocurred while trying to {} nvidia-persistenced.service", args.join(" "));
     }
 }
 
 // ---------- state ----------
 
+/// All PCI functions of the dGPU that are currently on the bus.
+fn dgpu_functions() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(PCI_DEVICES)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(DGPU_SLOT))
+        .map(|e| e.path())
+        .filter(|p| fs::read_to_string(p.join("vendor")).is_ok_and(|s| s.trim() == VENDOR_NVIDIA))
+        .collect();
+    v.sort();
+    v
+}
+
 fn render_rule_targets_nvidia() -> bool {
     fs::read_to_string(RENDER_RULE_PATH).is_ok_and(|c| c.contains(VENDOR_NVIDIA))
 }
 
-fn get_current_mode() -> Mode {
+/// Mode described by the files on disk (what the next boot will use).
+fn configured_mode() -> Mode {
     if exists(BLACKLIST_PATH) && exists(UDEV_INTEGRATED_PATH) {
         Mode::Integrated
     } else if render_rule_targets_nvidia() {
@@ -175,10 +205,30 @@ fn get_current_mode() -> Mode {
     }
 }
 
-// ---------- actions ----------
+/// Mode the running system is really in: is the dGPU on the bus, and which GPU
+/// does /dev/dri/envy-render point to right now.
+fn active_mode() -> Mode {
+    if dgpu_functions().is_empty() {
+        return Mode::Integrated;
+    }
+    let vendor = fs::canonicalize(RENDER_NODE)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_owned()))
+        .and_then(|n| fs::read_to_string(Path::new("/sys/class/drm").join(n).join("device/vendor")).ok());
+    if vendor.is_some_and(|v| v.trim() == VENDOR_NVIDIA) {
+        Mode::Nvidia
+    } else {
+        Mode::Hybrid
+    }
+}
 
-fn cleanup() {
-    let to_remove = [
+// ---------- transactional file changes ----------
+
+const OWNED_MARK: &str = "Automatically generated by EnvyControl";
+
+/// Every file EnvyControl may create or remove.
+fn managed_paths() -> Vec<String> {
+    let mut v: Vec<String> = [
         BLACKLIST_PATH,
         UDEV_INTEGRATED_PATH,
         UDEV_PM_PATH,
@@ -188,31 +238,106 @@ fn cleanup() {
         "/etc/X11/xorg.conf.d/90-nvidia.conf",
         "/lib/udev/rules.d/50-remove-nvidia.rules",
         "/lib/udev/rules.d/80-nvidia-pm.rules",
-    ];
-    for p in to_remove {
-        match fs::remove_file(p) {
-            Ok(()) => info!("Removed file {p}"),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => die(&format!("Failed to remove file '{p}': {e}")),
-        }
-    }
-    // Xorg/LightDM files from older versions: remove only if we generated them
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    // Xorg/LightDM files from older versions: only if we generated them
     for p in [
         "/etc/X11/xorg.conf",
         "/etc/X11/xorg.conf.d/10-nvidia.conf",
         "/etc/lightdm/nvidia.sh",
         "/etc/lightdm/lightdm.conf.d/20-nvidia.conf",
     ] {
-        if fs::read_to_string(p).is_ok_and(|c| c.contains("Automatically generated by EnvyControl")) {
-            match fs::remove_file(p) {
-                Ok(()) => info!("Removed legacy file {p}"),
-                Err(e) => error!("Failed to remove file '{p}': {e}"),
+        if fs::read_to_string(p).is_ok_and(|c| c.contains(OWNED_MARK)) {
+            v.push(p.to_string());
+        }
+    }
+    v
+}
+
+/// Previous contents of the managed files, used to roll back a failed switch.
+struct Snapshot(Vec<(String, Option<Vec<u8>>)>);
+
+impl Snapshot {
+    fn take(paths: &[String]) -> Self {
+        Snapshot(paths.iter().map(|p| (p.clone(), fs::read(p).ok())).collect())
+    }
+
+    fn restore(&self) {
+        for (path, old) in &self.0 {
+            let res = match old {
+                Some(data) => write_atomic(path, data),
+                None => match fs::remove_file(path) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                    _ => Ok(()),
+                },
+            };
+            if let Err(e) = res {
+                error!("Rollback of '{path}' failed: {e}");
             }
         }
     }
 }
 
-fn rebuild_initramfs() {
+fn write_atomic(path: &str, content: &[u8]) -> io::Result<()> {
+    let tmp = format!("{path}.envycontrol-tmp");
+    let res = (|| {
+        if let Some(parent) = Path::new(path).parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&tmp, content)?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
+        fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn apply_files(desired: &[(&str, String)], managed: &[String]) -> io::Result<()> {
+    for (path, content) in desired {
+        write_atomic(path, content.as_bytes())
+            .map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+        info!("Created file {path}");
+        if verbose() {
+            println!("{content}");
+        }
+    }
+    for path in managed {
+        if desired.iter().any(|(p, _)| p == path) {
+            continue;
+        }
+        match fs::remove_file(path) {
+            Ok(()) => info!("Removed file {path}"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{path}: {e}"))),
+        }
+    }
+    Ok(())
+}
+
+/// Replace the managed file set with `desired` and rebuild the initramfs.
+/// On any failure the previous files are restored and the initramfs rebuilt again.
+fn commit_config(desired: &[(&str, String)]) {
+    let managed = managed_paths();
+    let snapshot = Snapshot::take(&managed);
+    if let Err(e) = apply_files(desired, &managed) {
+        error!("Failed to apply configuration: {e}");
+        snapshot.restore();
+        die("Configuration rolled back; nothing was changed");
+    }
+    if !rebuild_initramfs() {
+        error!("An error ocurred while rebuilding the initramfs");
+        snapshot.restore();
+        warn!("Configuration rolled back, rebuilding the initramfs with the previous files");
+        rebuild_initramfs();
+        die("Configuration rolled back");
+    }
+}
+
+fn rebuild_initramfs() -> bool {
     let mut cmd = vec!["mkinitcpio", "-P"];
     if which("systemd-inhibit") {
         cmd = [
@@ -222,44 +347,119 @@ fn rebuild_initramfs() {
         .concat();
     }
     println!("Rebuilding the initramfs...");
-    if run(&cmd) {
+    let ok = run(&cmd);
+    if ok {
         println!("Successfully rebuilt the initramfs!");
-    } else {
-        die("An error ocurred while rebuilding the initramfs");
+    }
+    ok
+}
+
+// ---------- modes ----------
+
+fn desired_files(mode: Mode, rtd3: u8) -> Vec<(&'static str, String)> {
+    let render = |vendor: &str| (RENDER_RULE_PATH, RENDER_RULE.replacen("{}", vendor, 1));
+    match mode {
+        Mode::Integrated => vec![
+            // the compositor must keep rendering on the Intel GPU
+            render(VENDOR_INTEL),
+            // blacklist nouveau/nova/nvidia and power off the dGPU with udev
+            (BLACKLIST_PATH, BLACKLIST_CONTENT.to_string()),
+            (UDEV_INTEGRATED_PATH, UDEV_INTEGRATED.to_string()),
+        ],
+        Mode::Hybrid | Mode::Nvidia => {
+            let mut v = vec![(MODESET_PATH, MODESET_RTD3.replacen("{}", &rtd3.to_string(), 1))];
+            if rtd3 > 0 {
+                v.push((UDEV_PM_PATH, UDEV_PM_CONTENT.to_string()));
+            }
+            v.push(render(if mode == Mode::Nvidia { VENDOR_NVIDIA } else { VENDOR_INTEL }));
+            v
+        }
     }
 }
 
-fn modeset_content(rtd3: u8) -> String {
-    MODESET_RTD3.replacen("{}", &rtd3.to_string(), 1)
+const NVIDIA_MODULES: [&str; 5] = ["nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia", "i2c_nvidia_gpu"];
+
+/// Best effort: make the running system match `target` without a reboot.
+fn live_apply(target: Mode) {
+    println!("Applying the change without rebooting...");
+    run(&["udevadm", "control", "--reload"]);
+    match target {
+        Mode::Integrated => {
+            let loaded: Vec<&str> = NVIDIA_MODULES
+                .iter()
+                .copied()
+                .filter(|m| exists(&format!("/sys/module/{m}")))
+                .collect();
+            if !loaded.is_empty() {
+                let mut cmd = vec!["modprobe", "-r"];
+                cmd.extend(&loaded);
+                if !run(&cmd) {
+                    warn!("Nvidia modules are in use, cannot power off the GPU now");
+                    return;
+                }
+            }
+            // functions in reverse order: audio before the GPU itself
+            for dev in dgpu_functions().iter().rev() {
+                if let Err(e) = fs::write(dev.join("remove"), "1") {
+                    error!("Could not remove {}: {e}", dev.display());
+                    return;
+                }
+                info!("Removed {} from the PCI bus", dev.display());
+            }
+        }
+        Mode::Hybrid | Mode::Nvidia => {
+            if dgpu_functions().is_empty() {
+                if let Err(e) = fs::write(PCI_RESCAN, "1") {
+                    error!("PCI rescan failed: {e}");
+                    return;
+                }
+                for _ in 0..50 {
+                    if !dgpu_functions().is_empty() {
+                        break;
+                    }
+                    sleep(Duration::from_millis(100));
+                }
+                if dgpu_functions().is_empty() {
+                    error!("The Nvidia GPU did not show up after a PCI rescan");
+                    return;
+                }
+                run(&["udevadm", "settle"]);
+            }
+            run(&["modprobe", "nvidia_drm"]);
+            systemctl_persistenced(&["start"], "started");
+            // re-evaluate /dev/dri/envy-render for the existing DRM devices
+            run(&["udevadm", "trigger", "--subsystem-match=drm", "--action=change"]);
+            run(&["udevadm", "settle"]);
+        }
+    }
 }
 
 fn switch_mode(mode: Mode, args: &Args) {
     println!("Switching to {} mode", mode.as_str());
-    match mode {
-        Mode::Integrated => {
-            systemctl_persistenced("disable");
-            cleanup();
-            // the compositor must keep rendering on the Intel GPU
-            create_file(RENDER_RULE_PATH, &RENDER_RULE.replacen("{}", VENDOR_INTEL, 1));
-            // blacklist nouveau/nova/nvidia and power off the dGPU with udev
-            create_file(BLACKLIST_PATH, BLACKLIST_CONTENT);
-            create_file(UDEV_INTEGRATED_PATH, UDEV_INTEGRATED);
-        }
-        Mode::Hybrid | Mode::Nvidia => {
-            println!("PCI-Express Runtime D3 (RTD3) Power Management: {}", args.rtd3);
-            cleanup();
-            systemctl_persistenced("enable");
-            create_file(MODESET_PATH, &modeset_content(args.rtd3));
-            if args.rtd3 > 0 {
-                create_file(UDEV_PM_PATH, UDEV_PM_CONTENT);
-            }
-            let vendor = if mode == Mode::Nvidia { VENDOR_NVIDIA } else { VENDOR_INTEL };
-            create_file(RENDER_RULE_PATH, &RENDER_RULE.replacen("{}", vendor, 1));
-        }
+    if mode != Mode::Integrated {
+        println!("PCI-Express Runtime D3 (RTD3) Power Management: {}", args.rtd3);
     }
-    rebuild_initramfs();
-    println!("Operation completed successfully");
-    println!("Please reboot your computer for changes to take effect!");
+    commit_config(&desired_files(mode, args.rtd3));
+    // the service only changes once the files are safely in place
+    match mode {
+        Mode::Integrated => systemctl_persistenced(&["disable", "--now"], "disabled and stopped"),
+        _ => systemctl_persistenced(&["enable"], "enabled"),
+    }
+    println!("Configuration written");
+
+    if args.live {
+        live_apply(mode);
+        if active_mode() == mode {
+            println!("Mode {} is active now", mode.as_str());
+            if mode == Mode::Nvidia {
+                println!("Restart your niri session so it renders on the Nvidia GPU");
+            }
+        } else {
+            println!("Could not apply it live: reboot your computer for changes to take effect!");
+        }
+    } else {
+        println!("Please reboot your computer for changes to take effect!");
+    }
     println!(
         "niri: make sure ~/.config/niri/config.kdl has  debug {{ render-drm-device \"{RENDER_NODE}\" }}"
     );
@@ -276,18 +476,24 @@ fn main() {
     VERBOSE.store(args.verbose, Ordering::Relaxed);
 
     if args.query {
-        println!("{}", get_current_mode().as_str());
+        println!("{}", configured_mode().as_str());
+        return;
+    }
+    if args.status {
+        println!("configured: {}", configured_mode().as_str());
+        println!("active: {}", active_mode().as_str());
         return;
     }
 
     if let Some(mode) = args.switch {
         assert_root();
         assert_machine(args.any_machine);
+        acquire_lock();
         switch_mode(mode, &args);
     } else if args.reset {
         assert_root();
-        cleanup();
-        rebuild_initramfs();
+        acquire_lock();
+        commit_config(&[]);
         println!("Operation completed successfully");
     }
 }

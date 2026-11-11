@@ -6,10 +6,10 @@ Customized for one machine: **Lenovo IdeaPad Gaming 3 15IMH05** (DMI `82CG`, Int
 
 Two binaries:
 
-- `envycontrol`: the CLI (`-q`, `-s {integrated,hybrid,nvidia}`, `--rtd3 {0..3}` (default 2), `--reset`, `--any-machine`, `--verbose`).
+- `envycontrol`: the CLI (`-q`, `-s {integrated,hybrid,nvidia}`, `--status`, `--live`, `--rtd3 {0..3}` (default 2), `--reset`, `--any-machine`, `--verbose`).
 - `envycontrol-tray`: system tray icon (StatusNotifierItem) with a menu to switch modes. Uses `pkexec` for root.
 
-Modes (all need a reboot):
+Modes (config is written at once; with `--live` (the tray uses it) integrated <-> hybrid is applied without rebooting by removing the dGPU from the PCI bus or rescanning it. If the Nvidia modules are in use it falls back to "reboot needed"; `nvidia` needs a niri session restart):
 
 - `integrated`: nouveau/nvidia blacklisted, dGPU removed from the PCI bus by udev.
 - `hybrid`: nvidia loaded with `modeset=1` and fine-grained RTD3; Intel renders.
@@ -30,7 +30,15 @@ cargo build --release
 sudo install -Dm755 target/release/envycontrol target/release/envycontrol-tray /usr/local/bin/
 ```
 
-Requires `polkit` for the tray and `mkinitcpio`.
+`--status` prints both the configured mode (files, next boot) and the active one (what is running); the tray shows both. A switch is transactional: if writing files or `mkinitcpio` fails, the previous files are restored. A lock (`/run/envycontrol.lock`) prevents concurrent switches.
+
+### Arch package
+
+```
+cd packaging/arch && makepkg -si
+```
+
+Installs both binaries, a polkit policy (`org.envycontrol.switch`, for a clear password prompt) and a `.desktop` for the tray. It conflicts with the Python `envycontrol` package. Requires `polkit` and `mkinitcpio`.
 
 ## License
 
