@@ -7,7 +7,7 @@ Customized for one machine: **Lenovo IdeaPad Gaming 3 15IMH05** (DMI `82CG`, Int
 Two binaries:
 
 - `envycontrol`: the CLI (`-q`, `-s {integrated,hybrid,nvidia}`, `--status` (configured mode, active mode, dGPU power state), `--check` (diagnostics), `--live`, `--rtd3 {0..3}` (default 2), `--reset`, `--any-machine`, `--verbose`).
-- `envycontrol-tray`: system tray icon (StatusNotifierItem) with a menu to switch modes. Uses `pkexec` for root.
+- `envycontrol-tray`: system tray icon (StatusNotifierItem) with a menu to switch modes. Uses `pkexec` for root. The icon shows the GPU that is rendering now: the Intel logo in integrated, the Nvidia logo in nvidia, and the left half of one with the right half of the other in hybrid. The icons are embedded in the binary (no icon theme needed): `tools/gen_icons.py` turns `icons/intel.png` and `icons/nvidia.png` into `assets/*.argb` (run it again if you change the PNGs; needs Pillow).
 
 Modes (config is written at once; with `--live` (the tray uses it) integrated <-> hybrid is applied without rebooting by removing the dGPU from the PCI bus or rescanning it. If the Nvidia modules are in use it falls back to "reboot needed"; `nvidia` needs a niri session restart):
 
